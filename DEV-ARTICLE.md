@@ -1,6 +1,6 @@
 ---
 title: "How Sentry Agent Tracing Caught a 96% Token Leak and 3 Silent Tool Failures in My On-Call SRE Agent"
-published: false
+published: true
 tags: devchallenge, sentrychallenge, ai, observability
 ---
 
@@ -17,8 +17,9 @@ It runs on an open-source Python harness targeting an open-weight model (**`qwen
 
 ## Demo
 
-> **[PLACEHOLDER — Demo Link / Video]**
-> Insert either a short 60–90s recorded walkthrough of `python -m chainguard_agent web` + Sentry's **Explore → Agents** views, or a hosted demo link before publishing.
+Live traces were streamed directly to our Sentry project (`chainguard-sre.sentry.io`) across two multi-turn conversations:
+- **Before (Buggy)**: `conv_inc8841_buggy_b1660f73` (Traces `657cbab407644966815f6db069cfb9fc`, `c08f10173f0841b9b12fbcc057121f65`) — **8,377 ms**, **81,186 tokens**, **3 tool errors**
+- **After (Fixed)**: `conv_inc8841_fixed_2704d17f` (Traces `0f3de3b0a9d94be0923eb9158e693591`, `64ff9e5b83694149b8900359d9af82ca`) — **1,728 ms (-79.4%)**, **3,183 tokens (-96.1%)**, **0 tool errors**
 
 Quick local demo (no login required, works with any free Sentry Developer DSN):
 
@@ -93,7 +94,7 @@ Opening the trace in **Sentry → Explore → Agents** told a completely differe
 
 | Metric | Before (Buggy) | After (Fixed) | Improvement |
 | --- | ---: | ---: | ---: |
-| End-to-End Latency | 8,376 ms | 1,730 ms | **-79.3%** |
+| End-to-End Latency | 8,377 ms | 1,728 ms | **-79.4%** |
 | LLM Calls | 7 | 4 | **-3 calls** |
 | Tool Calls (Errors) | 8 (3 err, 37.5%) | 5 (0 err, 0.0%) | **100% errors eliminated** |
 | Input Tokens | 80,698 | 2,835 | **-96.5%** |
@@ -114,24 +115,29 @@ Opening the trace in **Sentry → Explore → Agents** told a completely differe
 
 1. **Canonicalize tool inputs + return structured errors**: Added `CHAIN_ALIASES` normalization (`"bsc-mainnet" -> "bsc"`, `"eth-mainnet" -> "ethereum"`, `"sol-mainnet" -> "solana"`) inside `fetch_rpc_metrics` and returned structured `{error, detail}` payloads on failure. **Tool errors dropped from 3 → 0.**
 2. **Tool-side log aggregation + compact multi-agent handoff**: Replaced the 80-line raw dump in `query_recent_logs` with deduplicated error signatures (`RPC_UPSTREAM_504: 53x`, `WS_SUBSCRIPTION_RESET: 27x`), shrinking the tool payload by **>90%**, and passed only the concise triage summary into Turn 2's **Remediation Verifier**. **Total tokens dropped from 81,186 → 3,183 (-96.1%).**
-3. **Parallel tool fan-out + static cacheable system prompts**: Executed all 4 read-only diagnostics concurrently via `ThreadPoolExecutor` (with per-thread `sentry_sdk.new_scope()`) and removed the per-request timestamp from `gen_ai.system_instructions`. **End-to-end latency dropped from 8,376 ms → 1,730 ms (-79.3%)** and prompt cache hit rate rose from **0% → 26.0%**.
+3. **Parallel tool fan-out + static cacheable system prompts**: Executed all 4 read-only diagnostics concurrently via `ThreadPoolExecutor` (with per-thread `sentry_sdk.new_scope()`) and removed the per-request timestamp from `gen_ai.system_instructions`. **End-to-end latency dropped from 8,377 ms → 1,728 ms (-79.4%)** and prompt cache hit rate rose from **0% → 26.0%**.
 
 ## Traces and Screenshots
 
-> **[SCREENSHOT PLACEHOLDER 1 — Dashboards → AI Agents → Overview]**
-> Capture side-by-side metrics showing `before-fix` vs `after-fix` environments (total tokens, latency, and tool error rate drop).
+### 1. Explore → Agents → Conversations Overview (`before-fix` vs `after-fix`)
+Side-by-side comparison of the two live conversations streamed to Sentry (`4` agent runs, `13` tool calls): `conv_inc8841_buggy_b1660f73` (`7.00s`, `7` messages, `3` errors) vs. `conv_inc8841_fixed_2704d17f` (`2.00s`, `4` messages, `0` errors).
 
-> **[SCREENSHOT PLACEHOLDER 2 — AI Spans Waterfall (Before / Buggy)]**
-> Capture the `before-fix` trace (`Triage Coordinator`) highlighting the 3 red `execute_tool fetch_rpc_metrics` error spans (`InvalidChainAliasError`), sequential staircase latency, and 10k+ input-token `gen_ai.chat` calls.
+![Sentry AI Agents Conversations Overview](https://raw.githubusercontent.com/kentsmallt/sentry-agent-tracing-demo/main/docs/screenshots/01-ai-agents-overview.png)
 
-> **[SCREENSHOT PLACEHOLDER 3 — AI Spans Waterfall (After / Fixed)]**
-> Capture the `after-fix` trace showing the 4 overlapping parallel `execute_tool` spans under `invoke_agent Triage Coordinator`, 0 errors, and 1.73s total duration.
+### 2. Before Fix — Buggy Trace Waterfall (`657cbab407644966815f6db069cfb9fc`)
+The `before-fix` `Triage Coordinator` trace (`6.17s`, `13` spans) shows sequential staircase execution with `execute_tool fetch_rpc_metrics` retried 4 times because of the swallowed `InvalidChainAliasError` and uncompacted log dumps driving token inflation.
 
-> **[SCREENSHOT PLACEHOLDER 4 — Tools Dashboard / Tool Errors Widget]**
-> Capture the `fetch_rpc_metrics` error breakdown showing `InvalidChainAliasError` and `gen_ai.tool.call.arguments: {"chain": "bsc-mainnet"}`.
+![Sentry Buggy Trace Waterfall](https://raw.githubusercontent.com/kentsmallt/sentry-agent-tracing-demo/main/docs/screenshots/02-buggy-trace-waterfall.png)
 
-> **[SCREENSHOT PLACEHOLDER 5 — Explore → Agents → Conversations Replay]**
-> Capture the 2-turn Conversation (`Triage Coordinator` → `Remediation Verifier`) showing collapsible `reasoning` blocks, linked `tool_call` / `tool_call_response` rows, and user `kent-sre`.
+### 3. After Fix — Parallel Clean Trace Waterfall (`0f3de3b0a9d94be0923eb9158e693591`)
+The `after-fix` `Triage Coordinator` trace (`1.00s`, `7` spans, `0` issues) shows all four read-only diagnostic tools executing concurrently in parallel under `invoke_agent Triage Coordinator` via `sentry_sdk.new_scope()`.
+
+![Sentry Fixed Trace Waterfall](https://raw.githubusercontent.com/kentsmallt/sentry-agent-tracing-demo/main/docs/screenshots/03-fixed-trace-waterfall.png)
+
+### 4. Multi-Turn Conversation Replay (`conv_inc8841_buggy_b1660f73`)
+Sentry's Conversations view links both separate agent traces (`657cbab4` and `c08f1017`) under one conversation ID, surfacing `7` LLM calls, `81K` tokens, and `3` tool errors across the full incident transcript.
+
+![Sentry Multi-Turn Conversation Replay](https://raw.githubusercontent.com/kentsmallt/sentry-agent-tracing-demo/main/docs/screenshots/04-conversations-view.png)
 
 ## Bonus
 
